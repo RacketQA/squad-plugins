@@ -12,6 +12,7 @@ from django.conf import settings
 from io import BytesIO
 from requests.adapters import HTTPAdapter, Retry
 from squad.core.models import Suite, SuiteMetadata, PluginScratch, KnownIssue, TestRun
+from squad.core.utils import split_list
 from squad.ci.tasks import update_testjob_status
 from squad.plugins import Plugin as BasePlugin
 from urllib.parse import urljoin, urlparse, parse_qs
@@ -110,14 +111,14 @@ class Tradefed(BasePlugin):
         buf.seek(0)
         return tradefed_tree
 
-    def _enqueue_testcases_chunk(self, testcases, testrun, suite):
+    def _enqueue_testcases_chunk(self, testcases, testrun, suite_slug):
         plugin_scratch = PluginScratch.objects.create(
             build=testrun.build,
             storage=json.dumps(testcases),
         )
 
         logger.debug(f"Created plugin scratch with ID: {plugin_scratch}")
-        task = create_testcase_tests.s(plugin_scratch.id, suite.slug, testrun.id, suite.id)
+        task = create_testcase_tests.s(plugin_scratch.id, suite_slug, testrun.id)
         del plugin_scratch
         return task
 
@@ -137,8 +138,9 @@ class Tradefed(BasePlugin):
         testcase = None
         test = None
         task_list = []
-        suite = None
         suite_slug = ''
+        suites_list = set()
+        issues_list = set()
 
         try:
             for event, element in ET.iterparse(buf, events=['start']):
@@ -146,7 +148,7 @@ class Tradefed(BasePlugin):
 
                     # When changing modules, enqueue whatever testcases might be in buffer
                     if len(testcases) > 0:
-                        task = self._enqueue_testcases_chunk(testcases, testrun, suite)
+                        task = self._enqueue_testcases_chunk(testcases, testrun, suite_slug)
                         task_list.append(task)
                         testcases = []
 
@@ -159,14 +161,14 @@ class Tradefed(BasePlugin):
                     suite_slug = f"{suite_prefix}/{module_name}"
                     logger.debug(f"Creating suite metadata: {suite_slug}")
 
-                    metadata, _ = SuiteMetadata.objects.get_or_create(suite=suite_slug, kind='suite')
-                    suite, _ = Suite.objects.get_or_create(slug=suite_slug, project=testrun.build.project, defaults={"metadata": metadata})
+                    # Saves suite slug to be get_or_save'ed later
+                    suites_list.add(suite_slug)
 
                 if element.tag == 'TestCase':
                     # Check if there's enough test cases to send to the queue
                     if len(testcases) == chunk_size:
                         logger.debug(f'Enqueueing {len(testcases)} TestCase tags')
-                        task = self._enqueue_testcases_chunk(testcases, testrun, suite)
+                        task = self._enqueue_testcases_chunk(testcases, testrun, suite_slug)
                         task_list.append(task)
                         testcases = []
 
@@ -184,13 +186,7 @@ class Tradefed(BasePlugin):
                         # ASSUMPTION_FAILURE will be added to the known issues list so they can show up
                         # as xfail tests
                         test_full_name = f"{suite_slug}/{testcase.get('name')}.{test.get('name')}"
-                        issue, _ = KnownIssue.objects.get_or_create(
-                            title=f'Tradefed/{test_full_name}',
-                            test_name=test_full_name,
-                        )
-
-                        issue.environments.add(testrun.environment)
-                        issue.save()
+                        issues_list.add(test_full_name)
 
                 if element.tag == 'StackTrace':
                     test['log'] = element.text
@@ -204,9 +200,75 @@ class Tradefed(BasePlugin):
 
         # Process remaining test cases that didn't make to the last chunk
         if len(testcases) > 0:
-            task = self._enqueue_testcases_chunk(testcases, testrun, suite)
+            task = self._enqueue_testcases_chunk(testcases, testrun, suite_slug)
             task_list.append(task)
 
+        """
+        This deserves a bit of attention:
+
+        The snippet below is required to keep the number of SQL queries under control, as number
+        of tests can vary. We need to reduce the amount of queries sent out to Postgres.
+
+        The strategy behind it is doing bulk `get_or_create`. Unfortunately such feature does not exist
+        in Django and we have to do it manually. Suites are added in batches of 1000, if a suite is already
+        present in the database, `ignore_conflicts=True` works as `get_or_create` behavior. The downside of bulk_create
+        is that it does not return id of objects because some might fail to insert.
+
+        Here's how we're reducing queries:
+        1. Bulk create SuiteMetadata(kind="suite")
+        2. Select ids of the batchh
+        3. Bulk create Suite
+        """
+        batch_size = 1000
+        for batch in split_list(list(suites_list), batch_size):
+            # Insert SuiteMetadata in bulk
+            SuiteMetadata.objects.bulk_create([
+                SuiteMetadata(
+                    suite=suite_slug,
+                    kind='suite',
+                ) for suite_slug in batch
+            ], ignore_conflicts=True)
+
+            # We need the extra SELECT due to `ignore_conflicts=True` above
+            metadata_ids = {
+                metadata.suite: metadata.id
+                for metadata in SuiteMetadata.objects.filter(kind='suite', suite__in=batch).all()
+            }
+
+            # Insert suites
+            Suite.objects.bulk_create([
+                Suite(
+                    slug=suite_slug,
+                    project=testrun.build.project,
+                    metadata_id=metadata_ids[suite_slug],
+                ) for suite_slug in batch
+            ], ignore_conflicts=True)
+
+        # Save KnownIssues in bulk as well
+        batch_size = 1000
+        for batch in split_list(list(issues_list), batch_size):
+            # There is a bug in SQUAD that allows creation of similar KnownIssue objects, there is no unique constraint
+            # so to work around that, we'll first check if there are existing known issues, and just then create new ones
+            # if needed
+            issues = KnownIssue.objects.filter(test_name__in=batch)
+            needs_creating = list(set(batch) - set([i.test_name for i in issues.all()]))
+
+            if len(needs_creating):
+                # Create known issues
+                KnownIssue.objects.bulk_create([
+                    KnownIssue(
+                        title=f'Tradefed/{test_full_name}',
+                        test_name=test_full_name,
+                    ) for test_full_name in batch
+                ], ignore_conflicts=True)
+
+            # Query all and make sure they have environment associated
+            issues = KnownIssue.objects.filter(test_name__in=batch).exclude(environments__in=[testrun.environment])
+            for issue in issues.all():
+                issue.environments.add(testrun.environment)
+                issue.save()
+
+        # Finally start tasks
         celery_chord(task_list)(update_build_status.s(testrun.pk, self.extra_args.get("job_id"), self.extra_args.get("job_status")))
 
     def _assign_test_log(self, buf, test_list):

@@ -3,6 +3,7 @@ import logging
 import requests_mock
 import tarfile
 import unittest
+import uuid
 from io import StringIO, BytesIO
 from unittest.mock import PropertyMock, MagicMock, Mock, patch
 from tradefed import Tradefed, ResultFiles, ExtractedResult
@@ -1086,43 +1087,62 @@ class TradefedLogsPluginTest(unittest.TestCase):
         def update_s(testrun_pk, job_id, job_status):
             return {}
 
-        def goc_mock(*args, **kwargs):
-            return kwargs, False
+        class ManagerMock:
+            objects = None
+
+            class QuerySetMock:
+                def __init__(self, objects=None):
+                    self.objects = objects
+
+                def all(self):
+                    return self.objects or []
+
+                def exclude(self, **kwargs):
+                    return ManagerMock.QuerySetMock(self.objects)
+
+            def filter(self, **kwargs):
+                return ManagerMock.QuerySetMock(self.objects)
+
+            def bulk_create(self, objects, **kwargs):
+                self.objects = objects
+
+        class SuiteMetatadaMock:
+            def __init__(self, **kwargs):
+                self.id = uuid.uuid4()
+                for attr, value in kwargs.items():
+                    setattr(self, attr, value)
+
+            objects = ManagerMock()
 
         class KnownIssueMock:
             def __init__(self, title, test_name):
+                assert title == 'Tradefed/cts/arm64-v8a.module_bar/TestCaseFoo.ztestSetAndGetBrightnessConfiguration'
+                assert test_name == 'cts/arm64-v8a.module_bar/TestCaseFoo.ztestSetAndGetBrightnessConfiguration'
+
                 self.environments = set()
                 self.title = title
                 self.test_name = test_name
-                self.saved = False
 
             def save(self):
-                self.saved = True
+                assert len(self.environments) == 1
 
-        def goc_knownissues(*args, **kwargs):
-            global knownissue
-            knownissue = KnownIssueMock(kwargs['title'], kwargs['test_name'])
-            return knownissue, False
+            objects = ManagerMock()
 
         tasks = defaultdict(list)
 
-        def enqueue_testcases(self, testcases, testrun, suite):
+        def enqueue_testcases(self, testcases, testrun, suite_slug):
             for testcase in testcases:
-                tasks[suite['slug']].append(testcase)
+                tasks[suite_slug].append(testcase)
 
         xmlbuf = StringIO(XML_RESULTS)
-        with patch("squad.core.models.SuiteMetadata.objects.get_or_create", goc_mock), \
-                patch("squad.core.models.Suite.objects.get_or_create", goc_mock), \
-                patch("squad.core.models.KnownIssue.objects.get_or_create", goc_knownissues), \
+        with patch("tradefed.SuiteMetadata", SuiteMetatadaMock), \
+                patch("tradefed.Suite"), \
+                patch("tradefed.KnownIssue", KnownIssueMock), \
                 patch("tradefed.celery_chord", chord_mock_func), \
                 patch("tradefed.tasks.update_build_status.s", update_s), \
                 patch("tradefed.Tradefed._enqueue_testcases_chunk", enqueue_testcases):
             self.plugin._extract_cts_results(xmlbuf, testrun, 'cts')
 
-        self.assertEqual(knownissue.title, 'Tradefed/cts/arm64-v8a.module_bar/TestCaseFoo.ztestSetAndGetBrightnessConfiguration')
-        self.assertEqual(knownissue.test_name, 'cts/arm64-v8a.module_bar/TestCaseFoo.ztestSetAndGetBrightnessConfiguration')
-        self.assertEqual(len(knownissue.environments), 1)
-        self.assertTrue(knownissue.saved)
         self.assertEqual(tasks['cts/arm64-v8a.module_foo'], [
             {
                 'name': 'TestCaseBar',
