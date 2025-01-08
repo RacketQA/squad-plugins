@@ -1,3 +1,8 @@
+# 1.35
+
+This 1.35 release reduces the number of database queries in order to improve
+overall performance in parsing Tradefed jobs.
+
 # 1.34.3
 
 This 1.34.3 release silence a few more error logs and adds a check if certain
