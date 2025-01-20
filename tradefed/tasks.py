@@ -120,7 +120,7 @@ def create_testcase_tests(pluginscratch_id, suite_slug, testrun_id):
                 metadata = metadata_names[test.metadata_id]
                 test_full_name = join_name(metadata.suite, metadata.name)
                 if test_full_name in issues.keys():
-                    test.known_issues.add(issues[test_full_name])
+                    test.known_issues.add(*issues[test_full_name])
 
     except Exception as e:
         logger.error(f"CTS/VTS error: {e}")
