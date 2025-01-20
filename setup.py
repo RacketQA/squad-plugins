@@ -2,7 +2,7 @@ from setuptools import setup
 
 setup(
     name='squad-linaro-plugins',
-    version='1.35',
+    version='1.35.1',
     author='Charles Oliveira',
     author_email='charles.oliveira@linaro.org',
     url='https://github.com/linaro/squadplugins',

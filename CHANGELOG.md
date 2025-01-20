@@ -1,3 +1,7 @@
+# 1.35.1
+
+This 1.35.1 release fixes a couple of lines of dead code and how known issues are created
+
 # 1.35
 
 This 1.35 release reduces the number of database queries in order to improve
