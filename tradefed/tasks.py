@@ -53,7 +53,6 @@ def create_testcase_tests(pluginscratch_id, suite_slug, testrun_id):
     suite = testrun.build.project.suites.get(slug=suite_slug)
 
     try:
-        test_list = []
         test_names = {}
         for test_case in test_cases:
             test_case_name = test_case.get("name")
@@ -123,7 +122,6 @@ def create_testcase_tests(pluginscratch_id, suite_slug, testrun_id):
                 if test_full_name in issues.keys():
                     test.known_issues.add(issues[test_full_name])
 
-        created_tests = Test.objects.bulk_create(test_list)
     except Exception as e:
         logger.error(f"CTS/VTS error: {e}")
 
