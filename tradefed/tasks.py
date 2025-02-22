@@ -97,7 +97,10 @@ def create_testcase_tests(pluginscratch_id, suite_slug, testrun_id):
             # We need the extra SELECT due to `ignore_conflicts=True` above
             metadata_ids = {}
             metadata_names = {}
-            for metadata in SuiteMetadata.objects.filter(kind='test', suite=suite_slug, name__in=list(batch)).all():
+            for metadata in SuiteMetadata.objects.filter(suite=suite_slug, name__in=list(batch)).all():
+                if metadata.kind != 'test':
+                    continue
+
                 metadata_ids[metadata.name] = metadata.id
                 metadata_names[metadata.id] = metadata
 
