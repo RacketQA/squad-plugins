@@ -1,3 +1,7 @@
+# 1.35.2
+
+This 1.35.2 release comes with a minor perfomance fix.
+
 # 1.35.1
 
 This 1.35.1 release fixes a couple of lines of dead code and how known issues are created
